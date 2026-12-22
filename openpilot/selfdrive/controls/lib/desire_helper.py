@@ -1,4 +1,5 @@
 from openpilot.cereal import log
+from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.params import Params
 from openpilot.selfdrive.carrot.bluetooth.model import CommandReader
@@ -11,6 +12,17 @@ from openpilot.selfdrive.controls.lib.desire_lib.constants import (
 )
 from openpilot.selfdrive.controls.lib.desire_lib.side_state import SideState
 from openpilot.selfdrive.controls.lib.desire_lib.maneuver_classifier import classify_maneuver_type
+
+NAV_TURN_INFO_LEFT = 1
+NAV_TURN_INFO_RIGHT = 2
+NAV_TURN_DIST_MIN_M = -15.0
+NAV_TURN_DIST_MAX_M = 35.0
+NAV_TURN_EXIT_DIST_MIN_M = -20.0
+NAV_TURN_EXIT_DIST_MAX_M = 40.0
+TURN_ASSIST_MIN_ENGAGE_SPEED = 1.0 * CV.KPH_TO_MS
+TURN_ASSIST_MAX_ENGAGE_SPEED = 25.0 * CV.KPH_TO_MS
+TURN_ASSIST_TORQUE_THRESHOLD = 150.0
+TURN_DESIRE_REPULSE_SEC = 1.0
 
 
 class DesireHelper:
@@ -62,6 +74,15 @@ class DesireHelper:
     self.laneChangeBsd = 0
     self.laneLineCheck = 0
     self.laneChangeDelay = 0.0
+    self.turnAssistMode = self.params.get_int("TurnAssistMode")
+
+    # turn assist / forced turn desire state (default off when TurnAssistMode == 0)
+    self.force_turn_latched_dir = BLINKER_NONE
+    self.force_turn_source = "none"  # "none" / "driver" / "nav"
+    self.force_turn_armed = True
+    self.force_turn_nav_dir_last = BLINKER_NONE
+    self.force_turn_active = False
+    self.turn_pulse_timer = 0.0
 
     # misc
     self.prev_desire_enabled = False
@@ -80,6 +101,7 @@ class DesireHelper:
       self.laneChangeBsd = self.params.get_int("LaneChangeBsd")
       self.laneLineCheck = self.params.get_int("LaneLineCheck")
       self.laneChangeDelay = self.params.get_float("LaneChangeDelay") * 0.1
+      self.turnAssistMode = self.params.get_int("TurnAssistMode")
 
   def _check_desire_state(self, modeldata, carstate, maneuver_type):
     desire_state = modeldata.meta.desireState
@@ -88,7 +110,9 @@ class DesireHelper:
 
     self.turn_desire_state = (desire_state[1] + desire_state[2]) > 0.1
 
-    if maneuver_type == "turn" and abs(carstate.steeringAngleDeg) > 80 and orientation_rate_future < orientation_rate:
+    if self.force_turn_active:
+      self.turn_disable_count = 0
+    elif maneuver_type == "turn" and abs(carstate.steeringAngleDeg) > 80 and orientation_rate_future < orientation_rate:
       self.turn_disable_count = int(10.0 / DT_MDL)
     else:
       self.turn_disable_count = max(0, self.turn_disable_count - 1)
@@ -219,6 +243,113 @@ class DesireHelper:
   def _is_last_lane(side: SideState) -> bool:
     return side.lane_exist_count.counter <= 0 and not side.lane_change_available_geom
 
+  @staticmethod
+  def _nav_turn_hint(carrotMan):
+    x_turn_info = int(getattr(carrotMan, "xTurnInfo", -1))
+    x_dist = float(getattr(carrotMan, "xDistToTurn", 0.0))
+    if x_turn_info == NAV_TURN_INFO_LEFT:
+      return BLINKER_LEFT, x_dist
+    if x_turn_info == NAV_TURN_INFO_RIGHT:
+      return BLINKER_RIGHT, x_dist
+    return BLINKER_NONE, x_dist
+
+  @staticmethod
+  def _signed_turn_torque(blinker_dir: int, steering_torque: float) -> float:
+    # Driver steeringTorque is positive for left, negative for right.
+    if blinker_dir == BLINKER_LEFT:
+      return float(steering_torque)
+    if blinker_dir == BLINKER_RIGHT:
+      return float(-steering_torque)
+    return 0.0
+
+  def _clear_force_turn(self, *, rearm: bool = False):
+    self.force_turn_latched_dir = BLINKER_NONE
+    self.force_turn_source = "none"
+    self.force_turn_active = False
+    if rearm:
+      self.force_turn_armed = True
+
+  def _update_force_turn(self, carstate, carrotMan, lateral_active: bool,
+                         below_lane_change_speed: bool, trailer_maneuver_blocked: bool,
+                         driver_st: int, driver_changed: bool, atc_st: int, atc_enabled: bool) -> int:
+    driver_has_blinker = driver_st in (BLINKER_LEFT, BLINKER_RIGHT)
+    nav_dir, nav_dist = self._nav_turn_hint(carrotMan)
+    nav_in_window = nav_dir != BLINKER_NONE and NAV_TURN_DIST_MIN_M <= nav_dist <= NAV_TURN_DIST_MAX_M
+    nav_in_exit_window = nav_dir != BLINKER_NONE and NAV_TURN_EXIT_DIST_MIN_M <= nav_dist <= NAV_TURN_EXIT_DIST_MAX_M
+
+    if nav_dir != self.force_turn_nav_dir_last:
+      if not driver_has_blinker:
+        self.force_turn_armed = True
+      self.force_turn_nav_dir_last = nav_dir
+
+    # Re-arm once the driver cycles the blinker or exits the current intersection window.
+    if driver_has_blinker and driver_changed:
+      self.force_turn_armed = True
+    elif not driver_has_blinker and not nav_in_exit_window:
+      self.force_turn_armed = True
+
+    if self.turnAssistMode <= 0 or not lateral_active or not below_lane_change_speed or trailer_maneuver_blocked:
+      self._clear_force_turn(rearm=self.turnAssistMode <= 0)
+      return BLINKER_NONE
+
+    if self.turnAssistMode == 1:
+      self.force_turn_latched_dir = BLINKER_NONE
+      self.force_turn_source = "none"
+      if driver_has_blinker:
+        self.force_turn_active = True
+        return driver_st
+      if atc_enabled and self.atc_type in ("turn left", "turn right") and nav_in_window and atc_st in (BLINKER_LEFT, BLINKER_RIGHT):
+        self.force_turn_active = True
+        return atc_st
+      self.force_turn_active = False
+      return BLINKER_NONE
+
+    # TurnAssistMode >= 2: engage forced turn desire only on an intentional driver nudge
+    # toward either the driver blinker (priority) or active navigation turn guidance.
+    torque = float(carstate.steeringTorque)
+    if self.force_turn_latched_dir == BLINKER_NONE:
+      if driver_has_blinker:
+        cand_dir, cand_source = driver_st, "driver"
+      elif nav_in_window:
+        cand_dir, cand_source = nav_dir, "nav"
+      else:
+        cand_dir, cand_source = BLINKER_NONE, "none"
+
+      in_engage_speed = TURN_ASSIST_MIN_ENGAGE_SPEED <= float(carstate.vEgo) <= TURN_ASSIST_MAX_ENGAGE_SPEED
+      if (self.force_turn_armed and in_engage_speed and cand_dir != BLINKER_NONE and
+          self._signed_turn_torque(cand_dir, torque) >= TURN_ASSIST_TORQUE_THRESHOLD):
+        self.force_turn_latched_dir = cand_dir
+        self.force_turn_source = cand_source
+        self.force_turn_armed = False
+        self.force_turn_active = True
+        return cand_dir
+
+      self.force_turn_active = False
+      return BLINKER_NONE
+
+    # Already latched: check opposing torque or source cancellation.
+    latched_dir = self.force_turn_latched_dir
+    if self._signed_turn_torque(latched_dir, torque) <= -TURN_ASSIST_TORQUE_THRESHOLD:
+      self._clear_force_turn(rearm=False)
+      return BLINKER_NONE
+
+    if self.force_turn_source == "driver":
+      if not driver_has_blinker or driver_st != latched_dir:
+        self._clear_force_turn(rearm=not driver_has_blinker)
+        return BLINKER_NONE
+    elif self.force_turn_source == "nav":
+      if driver_has_blinker:
+        if driver_st != latched_dir:
+          self._clear_force_turn(rearm=True)
+          return BLINKER_NONE
+        self.force_turn_source = "driver"
+      elif nav_dir != latched_dir or not nav_in_exit_window:
+        self._clear_force_turn(rearm=True)
+        return BLINKER_NONE
+
+    self.force_turn_active = True
+    return latched_dir
+
   # ─────────────────────────────────────────────
   # main update
   # ─────────────────────────────────────────────
@@ -254,8 +385,17 @@ class DesireHelper:
       not below_lane_change_speed and not trailer_maneuver_blocked))
     atc_st, atc_enabled = self._update_atc_blinker(carrotMan, driver_st, remote)
 
+    forced_dir = self._update_force_turn(
+      carstate, carrotMan, lateral_active, below_lane_change_speed, trailer_maneuver_blocked,
+      driver_st, driver_changed, atc_st, atc_enabled,
+    )
+
     desire_enabled = driver_enabled or atc_enabled
     blinker_state = driver_st if driver_enabled else atc_st
+    if self.force_turn_active and forced_dir in (BLINKER_LEFT, BLINKER_RIGHT):
+      desire_enabled = True
+      blinker_state = forced_dir
+      self.turn_disable_count = 0
 
     # 선택된 side (FSM은 이 side만 참고)
     side = self._get_selected_side(blinker_state) if blinker_state in (BLINKER_LEFT, BLINKER_RIGHT) else None
@@ -332,9 +472,14 @@ class DesireHelper:
 
       if trailer_maneuver_blocked and new_type in ("lane_change", "turn"):
         new_type = "none"
+      elif self.force_turn_active and desire_enabled:
+        new_type = "turn"
 
       # switching rules
-      if self.maneuver_type == "lane_change" and new_type == "turn" and self.lane_change_state not in (
+      if self.force_turn_active and new_type == "turn":
+        self.maneuver_type = "turn"
+        self.lane_change_state = LaneChangeState.off
+      elif self.maneuver_type == "lane_change" and new_type == "turn" and self.lane_change_state not in (
         LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting
       ):
         self.maneuver_type = "turn"
@@ -476,8 +621,16 @@ class DesireHelper:
     if self.turn_direction != TurnDirection.none:
       self.desire = TURN_DESIRES[self.turn_direction]
       self.lane_change_direction = self.turn_direction
+      if self.force_turn_active:
+        self.turn_pulse_timer += DT_MDL
+        if self.turn_pulse_timer >= TURN_DESIRE_REPULSE_SEC - 1e-6:
+          self.turn_pulse_timer = 0.0
+          self.desire = log.Desire.none
+      else:
+        self.turn_pulse_timer = 0.0
     else:
       self.desire = DESIRES[self.lane_change_direction][self.lane_change_state]
+      self.turn_pulse_timer = 0.0
 
     # keep pulse
     if self.lane_change_state in (LaneChangeState.off, LaneChangeState.laneChangeStarting):

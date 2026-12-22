@@ -17,13 +17,16 @@ from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from opendbc.car.volkswagen.values import MEB_CURVATURE_PID_KP, MEB_CURVATURE_PID_KI, MEB_CURVATURE_PID_KF, MEB_CURVATURE_MAX
 
-from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb
+from openpilot.selfdrive.controls.lib.drive_helpers import (
+  LOW_SPEED_TURN_MAX_CURVATURE, MAX_CURVATURE, clip_curvature, get_lag_adjusted_curvature, is_volkswagen_meb,
+)
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_CONTROL_SPEED
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
+from openpilot.selfdrive.controls.lib.turn_assist import TurnAssist
 
 
 from openpilot.common.realtime import DT_CTRL, DT_MDL
@@ -100,6 +103,7 @@ class Controls:
     elif self.CP.lateralTuning.which() == 'torque':
       self.LaC = LatControlTorque(self.CP, self.CI)
     self.carrot_controls = CarrotControls(self.CP)
+    self.turn_assist = TurnAssist(self.params)
 
   def update(self):
     self.sm.update(15)
@@ -154,6 +158,14 @@ class Controls:
                                            CS.steerFaultTemporary, CS.steerFaultPermanent, below_min_speed,
                                            CS.standstill, steer_at_standstill)
     CC.latActive = self.carrot_controls.lat_suspend_control(CS, CC.latActive)
+    lat_standstill_paused = (
+      not CC.latActive and
+      not self.carrot_controls.lat_suspend_active and
+      (CS.standstill or below_min_speed) and
+      lateral_control_allowed(self.sm['selfdriveState'].active, lateral_enabled, CS.latEnabled,
+                              CS.steerFaultTemporary, CS.steerFaultPermanent, False,
+                              False, False)
+    )
     CC.longActive = CC.enabled and not any(e.overrideLongitudinal for e in self.sm['onroadEvents']) and self.CP.openpilotLongitudinalControl
 
     actuators = CC.actuators
@@ -211,7 +223,15 @@ class Controls:
     else:      
       new_desired_curvature = smooth_value(model_v2.action.desiredCurvature, self.desired_curvature, 0.1)
 
-    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
+    yaw_rate_rad = self.calibrated_pose.angular_velocity.yaw if self.calibrated_pose is not None else None
+    new_desired_curvature, turn_assist_active = self.turn_assist.update(
+      CS, CC.latActive, self.curvature, new_desired_curvature, model_v2, self.sm['carrotMan'],
+      yaw_rate_rad=yaw_rate_rad, standstill_pause=lat_standstill_paused,
+    )
+    relax_curvature = self.turn_assist.relax_curvature_limit(CS, model_v2)
+    max_curvature = LOW_SPEED_TURN_MAX_CURVATURE if (turn_assist_active or relax_curvature) else MAX_CURVATURE
+    self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature,
+                                                               lp.roll, max_curvature=max_curvature)
 
     actuators.curvature = float(self.desired_curvature)
 
