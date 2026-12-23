@@ -599,3 +599,25 @@ class TestLayer1DesireAndCurvature:
     helper.update(make_cs(v_kph=12.0, torque=0.0), model, True, 0.0, cm_exit, SimpleNamespace())
     cm_left = make_carrot_man(x_turn_info=1, x_dist=15.0, atc_type="none")
     assert helper.update(make_cs(v_kph=12.0, torque=+150.0), model, True, 0.0, cm_left, SimpleNamespace()) == log.Desire.turnLeft
+
+
+class TestTurnAssistMenuSchema:
+  def test_turn_assist_settings_exposed_in_lanechange_menu(self):
+    from openpilot.selfdrive.carrot.server.config import DEFAULT_SETTINGS_PATH
+    from openpilot.selfdrive.carrot.server.services.settings import build_menu_categories, group_index, read_settings_file
+
+    settings = read_settings_file(DEFAULT_SETTINGS_PATH)
+    _, by_name, _ = group_index(settings)
+    categories = build_menu_categories(settings, by_name)
+    assert categories is not None
+
+    driving = next(cat for cat in categories if cat["id"] == "DRIVING")
+    steering = next(grp for grp in driving["groups"] if grp["id"] == "STEER")
+    lane_change = next(sec for sec in steering["sections"] if sec["id"] == "STEER_LANECHANGE")
+
+    assert "TurnAssistMode" in lane_change["items"]
+    assert "TurnAssistBaseCurvature" in lane_change["items"]
+    assert by_name["TurnAssistMode"]["default"] == 0
+    assert by_name["TurnAssistMode"]["control"] == "select"
+    assert len(by_name["TurnAssistMode"]["options"]["ko"]) == 3
+    assert by_name["TurnAssistBaseCurvature"]["default"] == 15

@@ -151,7 +151,9 @@
                 "AutoTurnControl",
                 "AutoTurnControlSpeedTurn",
                 "AutoTurnControlTurnEnd",
-                "AutoTurnMapChange"
+                "AutoTurnMapChange",
+                "TurnAssistMode",
+                "TurnAssistBaseCurvature"
               ]
             },
             {
@@ -1401,7 +1403,13 @@
       "min": 0,
       "max": 2,
       "default": 0,
-      "unit": 1
+      "unit": 1,
+      "control": "select",
+      "options": {
+        "ko": ["사용안함", "모델 지시 개선만", "모델 지시 + 살짝 톡 보조"],
+        "en": ["Off", "Model turn desire only", "Model desire + nudge assist"],
+        "zh": ["关闭", "仅增强转向意图", "转向意图+轻推辅助"]
+      }
     },
     {
       "group": "조향일반",
