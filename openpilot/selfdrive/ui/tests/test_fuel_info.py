@@ -150,3 +150,32 @@ def test_line_grows_left_when_wider_than_the_navigation_box(fuel):
   line = calls[0][1]
   assert line.width > nav.width
   assert line.x + line.width == nav.x + nav.width
+
+
+def test_outside_temp_integer_rounding_and_three_row_box(fuel):
+  module, calls = fuel
+  assert module.fuel_info_items(645.0, 18.6, -3.5, True) == [
+    ("주행 가능", "645", "km"),
+    ("평균 연비", "18.6", "km/L"),
+    ("외기 온도", "-4", "°C"),
+  ]
+  assert module.fuel_info_items(0.0, 0.0, -0.4, True) == [("외기 온도", "0", "°C")]
+  assert module.fuel_info_items(0.0, 0.0, 0.0, True) == [("외기 온도", "0", "°C")]
+  assert module.fuel_info_items(0.0, 0.0, 23.5, True) == [("외기 온도", "24", "°C")]
+  assert module.fuel_info_items(0.0, 0.0, 0.0, False) == []
+  assert module.fuel_info_items(0.0, 0.0, float("nan"), True) == []
+
+  rect = module.rl.Rectangle(30, 30, 2100, 1020)
+  module.draw_fuel_info(rect, module.fuel_info_items(645, 18.6, -3.5, True), None, None, 1030)
+  assert calls[0][1].height == module.BOX_ROW_HEIGHT * 3 + module.BOX_PAD
+  assert [c[1] for c in texts(calls)] == ["주행 가능", "km", "645", "평균 연비", "km/L", "18.6", "외기 온도", "°C", "-4"]
+  assert len([c for c in calls if c[0] == "divider"]) == 2
+
+  # Navigation bar renders all 3 items with 2 vertical dividers, right-aligned to nav_box
+  calls.clear()
+  nav = module.rl.Rectangle(1330, 740, 790, 300)
+  module.draw_fuel_info(rect, module.fuel_info_items(645, 18.6, -3.5, True), None, nav, 1030)
+  line = calls[0][1]
+  assert line.x + line.width == pytest.approx(nav.x + nav.width)
+  assert len([c for c in calls if c[0] == "divider"]) == 2
+  assert [c[1] for c in texts(calls)] == ["주행 가능", "645", "km", "평균 연비", "18.6", "km/L", "외기 온도", "-4", "°C"]

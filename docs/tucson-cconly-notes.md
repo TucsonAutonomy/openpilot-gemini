@@ -77,6 +77,7 @@ TucsonAutonomy/openpilot 포크에서 2017 투싼 디젤(CC 온리)용으로 작
 
 - 겹치기 쉬운 파일: `cruise.py`(크루즈 버튼), `car.capnp`(항목 번호), `log.capnp`(이벤트 번호).
   carrot-cconly2를 만들 때 아주아톰이 `radarInput @93`를 추가해서 `cruiseLampOn`을 `@94`로 옮겼습니다.
+  이후 투싼 계기판 정보로 `fuelRange @95`, `fuelEconomy @96`, `outsideTemp @97`, `outsideTempValid @98`을 사용합니다(외기온도는 `FATC11 CR_Fatc_OutTemp` 우선, `DATC11 CR_Datc_OutTempC` 폴백, 우측 하단 `fuel_info.py`에 정수 `°C` 자동 표시).
 - 리모컨 기능에서 겹치기 쉬운 파일: 현대 `carcontroller.py`, `safety_hyundai.h`, `bluetooth/model.py`, `bluetooth/daemon.py`,
   웹 `bluetooth_mapping.js`·`bluetooth.js`. 웹 파일을 고치면 `openpilot/selfdrive/carrot/web`에서 `node build.mjs`로 다시 묶고,
   생성 파일(`js/generated/tools.js`, `generated/asset-manifest.json`)도 함께 커밋합니다.

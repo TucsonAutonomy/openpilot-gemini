@@ -1,14 +1,16 @@
-"""carrot: the cluster's trip computer (distance to empty, average fuel economy) in the bottom-right corner.
+"""carrot: the cluster's trip computer (distance to empty, average fuel economy) and outside air temperature
+in the bottom-right corner.
 
-Normally a two-row box above the bottom border. While the navigation box takes that corner, the same values
-move to one line just above it, as wide as the navigation box. Nothing is drawn when the car reports neither.
+Normally a stacked box above the bottom border. While the navigation box takes that corner, the same values
+move to one line just above it, as wide as the navigation box. Nothing is drawn when the car reports none.
 """
+import math
 import pyray as rl
 
 from openpilot.system.ui.lib.text_draw import draw_text_ui_style
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 
-# two-row box
+# stacked box
 BOX_LABEL_SIZE = 26
 BOX_VALUE_SIZE = 55
 BOX_PAD = 20
@@ -16,7 +18,7 @@ BOX_ROW_HEIGHT = 98
 BOX_LABEL_GAP = 28  # between a label and its value
 BOX_RADIUS = 28
 BOX_RIGHT_MARGIN = 20
-BOX_VALUE_TEMPLATES = {"km": "999", "km/L": "99.9"}  # by unit; keeps the box width steady as the numbers change
+BOX_VALUE_TEMPLATES = {"km": "999", "km/L": "99.9", "°C": "-99"}  # by unit; keeps the box width steady as the numbers change
 
 # one line above the navigation box
 LINE_LABEL_SIZE = 34
@@ -37,13 +39,25 @@ DEFAULT_BASELINE = 0.86  # bottom of the digits as a fraction of the line height
 _baselines: dict[int, float] = {}
 
 
-def fuel_info_items(fuel_range: float, fuel_economy: float) -> list[tuple[str, str, str]]:
-  """(label, value, unit) rows for what the car reports; a value of 0 means it is not reported."""
+def _format_outside_temp(temp: float) -> str:
+  rounded = int(math.copysign(math.floor(abs(temp) + 0.5), temp))
+  return "0" if rounded == 0 else str(rounded)
+
+
+def fuel_info_items(
+  fuel_range: float,
+  fuel_economy: float,
+  outside_temp: float | None = None,
+  outside_temp_valid: bool = False,
+) -> list[tuple[str, str, str]]:
+  """(label, value, unit) rows for what the car reports; fuel 0 or invalid temperature is skipped."""
   items = []
   if fuel_range > 0:
     items.append(("주행 가능", f"{fuel_range:.0f}", "km"))
   if fuel_economy > 0:
     items.append(("평균 연비", f"{fuel_economy:.1f}", "km/L"))
+  if outside_temp_valid and outside_temp is not None and math.isfinite(outside_temp):
+    items.append(("외기 온도", _format_outside_temp(outside_temp), "°C"))
   return items
 
 

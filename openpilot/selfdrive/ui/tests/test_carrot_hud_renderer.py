@@ -683,6 +683,22 @@ def test_fuel_info_is_skipped_without_room_or_fields(hud_module, monkeypatch, wi
   assert calls == []
 
 
+def test_fuel_info_includes_outside_temp_when_valid(hud_module, monkeypatch):
+  module, fake_ui_state = hud_module
+  renderer = object.__new__(module.HudRenderer)
+  renderer._show_tpms = 1
+  renderer._font_display = "display font"
+  renderer._tbt_box = None
+  fake_ui_state.sm = {"carState": SimpleNamespace(fuelRange=645.0, fuelEconomy=18.6, outsideTemp=-3.5, outsideTempValid=True)}
+  calls = []
+  monkeypatch.setattr(module, "draw_fuel_info", lambda *args: calls.append(args))
+
+  rect = module.rl.Rectangle(30, 30, 2100, 1020)
+  renderer._draw_fuel_info(rect)
+
+  assert calls == [(rect, [("주행 가능", "645", "km"), ("평균 연비", "18.6", "km/L"), ("외기 온도", "-4", "°C")], "display font", None, 1030)]
+
+
 def test_vehicle_navigation_profile_does_not_force_speed_with_cruise_off(hud_module):
   module, _ = hud_module
   sm = {

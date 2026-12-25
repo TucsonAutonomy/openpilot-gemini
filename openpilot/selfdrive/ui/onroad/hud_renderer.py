@@ -1096,12 +1096,14 @@ class HudRenderer(Widget):
       self._draw_tpms_values(bx, rect.y + rect.height - 125, dw, fl, fr, rl_v, rr)
 
   def _draw_fuel_info(self, rect: rl.Rectangle) -> None:
-    # carrot: the cluster's distance to empty and average fuel economy (see fuel_info.py)
+    # carrot: the cluster's distance to empty, average fuel economy, and outside air temperature (see fuel_info.py)
     if rect.width < 1200:
       return
     try:
       car_state = ui_state.sm['carState']
-      items = fuel_info_items(car_state.fuelRange, car_state.fuelEconomy)
+      outside_temp_valid = bool(getattr(car_state, 'outsideTempValid', False))
+      outside_temp = getattr(car_state, 'outsideTemp', 0.0) if outside_temp_valid else None
+      items = fuel_info_items(car_state.fuelRange, car_state.fuelEconomy, outside_temp, outside_temp_valid)
     except Exception:
       return
     # TPMS shown at the bottom (ShowTpms 2/3) takes the same corner, so the box sits above its values
