@@ -14,13 +14,25 @@ PAUSE_SPEED = 0.5 * CV.KPH_TO_MS
 PAUSE_RESET_T = 20.0
 
 K_PER_METER = 0.035
-HANDOFF_FADE_RATE = 0.15
+HANDOFF_FADE_RATE = 0.30
 ABORT_FADE_RATE = 0.50
 
 MIN_HANDOFF_DEG = 20.0
 MODEL_CONFIRM_K = 0.05
 MODEL_CONFIRM_T = 0.3
 MODEL_STABLE_YSTD = 0.35
+MODEL_STRAIGHT_MIN_DEG = 35.0
+MODEL_STRAIGHT_TARGET_RATIO = 0.45
+MODEL_STRAIGHT_K = 0.02
+MODEL_STRAIGHT_YSTD = 0.40
+MODEL_STRAIGHT_T = 0.25
+MODEL_COUNTER_K = -0.015
+MODEL_COUNTER_T = 0.15
+STEER_UNWIND_MIN_TURN_DEG = 25.0
+STEER_UNWIND_PEAK_DEG = 80.0
+STEER_UNWIND_MAX_DEG = 50.0
+STEER_UNWIND_MIN_DEG = 30.0
+STEER_UNWIND_RATIO = 0.40
 ABORT_ANGLE_DEG = 85.0
 TIMEOUT_T = 8.0
 
@@ -214,9 +226,12 @@ class TurnAssist:
     self.nav_deg: float | None = None
 
     self.turned_deg = 0.0
+    self.peak_steer_deg = 0.0
     self.elapsed_t = 0.0
     self.pause_t = 0.0
     self.model_confirm_t = 0.0
+    self.model_straight_t = 0.0
+    self.model_counter_t = 0.0
     self.fade_rate = HANDOFF_FADE_RATE
 
   def _refresh_params(self) -> None:
@@ -241,9 +256,12 @@ class TurnAssist:
     self.target_deg = DEFAULT_TARGET_DEG
     self.nav_deg = None
     self.turned_deg = 0.0
+    self.peak_steer_deg = 0.0
     self.elapsed_t = 0.0
     self.pause_t = 0.0
     self.model_confirm_t = 0.0
+    self.model_straight_t = 0.0
+    self.model_counter_t = 0.0
     self.fade_rate = HANDOFF_FADE_RATE
     if rearm:
       self.armed = True
@@ -323,13 +341,16 @@ class TurnAssist:
     ]
     print(" ".join(parts))
 
-  def _enter_fade(self, rate: float, reason: str, v_ego: float) -> None:
+  def _enter_fade(self, rate: float, reason: str, v_ego: float, *, is_handoff: bool = False) -> None:
     if self.state != "fade":
       self.state = "fade"
       self.fade_rate = rate
-      event = "handoff" if rate == HANDOFF_FADE_RATE else "abort"
       if reason == "timeout":
         event = "timeout"
+      elif is_handoff or rate == HANDOFF_FADE_RATE:
+        event = "handoff"
+      else:
+        event = "abort"
       self._log_event(event, reason=reason, v_ego=v_ego)
     else:
       self.fade_rate = max(self.fade_rate, rate)
@@ -462,9 +483,12 @@ class TurnAssist:
       self._locked_nav_dir = nav_dir
       self._driver_rearm_pending = False
       self.turned_deg = 0.0
+      self.peak_steer_deg = max(0.0, -cand_dir * float(getattr(CS, "steeringAngleDeg", 0.0)))
       self.elapsed_t = 0.0
       self.pause_t = 0.0
       self.model_confirm_t = 0.0
+      self.model_straight_t = 0.0
+      self.model_counter_t = 0.0
       self.fade_rate = HANDOFF_FADE_RATE
 
       # Only trust nav polyline geometry when near an active route turn.
@@ -514,6 +538,10 @@ class TurnAssist:
           ds = max(0.0, v_ego) * DT_CTRL
           self.assist_k = min(self.assist_k + K_PER_METER * ds, self.k_target)
 
+          signed_steer = -self.direction * float(getattr(CS, "steeringAngleDeg", 0.0))
+          if signed_steer > self.peak_steer_deg:
+            self.peak_steer_deg = signed_steer
+
           if yaw_rate_rad is not None and math.isfinite(yaw_rate_rad):
             signed_yaw_rate = max(0.0, self.direction * float(yaw_rate_rad))
           else:
@@ -532,16 +560,42 @@ class TurnAssist:
               self.model_confirm_t = 0.0
 
             y_std = self._model_ystd_10(model_v2)
-            if self.model_confirm_t >= MODEL_CONFIRM_T - 1e-6:
-              self._enter_fade(HANDOFF_FADE_RATE, "model_confirmed", v_ego)
+            straight_min_deg = max(MODEL_STRAIGHT_MIN_DEG, MODEL_STRAIGHT_TARGET_RATIO * self.target_deg)
+            if self.turned_deg >= straight_min_deg and model_k <= MODEL_COUNTER_K:
+              self.model_counter_t += DT_CTRL
+            else:
+              self.model_counter_t = 0.0
+
+            if (self.turned_deg >= straight_min_deg and model_k <= MODEL_STRAIGHT_K and
+                y_std is not None and y_std < MODEL_STRAIGHT_YSTD):
+              self.model_straight_t += DT_CTRL
+            else:
+              self.model_straight_t = 0.0
+
+            unwind_thresh = min(STEER_UNWIND_MAX_DEG, max(STEER_UNWIND_MIN_DEG, STEER_UNWIND_RATIO * self.peak_steer_deg))
+            steer_unwound = (
+              self.turned_deg >= STEER_UNWIND_MIN_TURN_DEG and
+              self.peak_steer_deg >= STEER_UNWIND_PEAK_DEG and
+              signed_steer <= unwind_thresh
+            )
+
+            if self.model_counter_t >= MODEL_COUNTER_T - 1e-6:
+              self._enter_fade(ABORT_FADE_RATE, "model_counter", v_ego, is_handoff=True)
+            elif self.model_straight_t >= MODEL_STRAIGHT_T - 1e-6:
+              self._enter_fade(ABORT_FADE_RATE, "model_straight", v_ego, is_handoff=True)
+            elif steer_unwound:
+              self._enter_fade(ABORT_FADE_RATE, "steer_unwound", v_ego, is_handoff=True)
+            elif self.model_confirm_t >= MODEL_CONFIRM_T - 1e-6:
+              self._enter_fade(HANDOFF_FADE_RATE, "model_confirmed", v_ego, is_handoff=True)
             elif self.turned_deg >= 0.55 * self.target_deg and y_std is not None and y_std < MODEL_STABLE_YSTD:
-              self._enter_fade(HANDOFF_FADE_RATE, "model_stable", v_ego)
+              self._enter_fade(HANDOFF_FADE_RATE, "model_stable", v_ego, is_handoff=True)
             elif self.turned_deg >= self.max_assist_deg:
-              self._enter_fade(HANDOFF_FADE_RATE, "max_assist_deg", v_ego)
+              self._enter_fade(HANDOFF_FADE_RATE, "max_assist_deg", v_ego, is_handoff=True)
 
     # ── FADE: smooth handoff or rapid abort decay ──
     if self.state == "fade":
-      if (self.source == "driver" and driver_dir != self.direction) or v_ego > MAX_SPEED_OFF:
+      model_k = self.direction * self._model_desired_curvature(model_v2, desired_curvature)
+      if (self.source == "driver" and driver_dir != self.direction) or v_ego > MAX_SPEED_OFF or model_k <= MODEL_STRAIGHT_K:
         self.fade_rate = max(self.fade_rate, ABORT_FADE_RATE)
       self.assist_k = max(0.0, self.assist_k - self.fade_rate * DT_CTRL)
       if self.assist_k <= 0.0:

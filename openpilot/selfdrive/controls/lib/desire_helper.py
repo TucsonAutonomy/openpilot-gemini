@@ -21,8 +21,17 @@ NAV_TURN_EXIT_DIST_MIN_M = -20.0
 NAV_TURN_EXIT_DIST_MAX_M = 40.0
 TURN_ASSIST_MIN_ENGAGE_SPEED = 1.0 * CV.KPH_TO_MS
 TURN_ASSIST_MAX_ENGAGE_SPEED = 25.0 * CV.KPH_TO_MS
+TURN_ASSIST_PAUSE_SPEED = 0.5 * CV.KPH_TO_MS
 TURN_ASSIST_TORQUE_THRESHOLD = 150.0
 TURN_DESIRE_REPULSE_SEC = 1.0
+FORCE_TURN_PEAK_COMMIT_DEG = 65.0
+FORCE_TURN_COMPLETE_PEAK_DEG = 70.0
+FORCE_TURN_UNWIND_MAX_DEG = 50.0
+FORCE_TURN_UNWIND_MIN_DEG = 30.0
+FORCE_TURN_UNWIND_RATIO = 0.40
+FORCE_TURN_COMPLETE_DISABLE_SEC = 4.0
+FORCE_TURN_MAX_SEC = 6.0
+FORCE_TURN_MAX_REPULSES = 2
 
 
 class DesireHelper:
@@ -82,6 +91,11 @@ class DesireHelper:
     self.force_turn_armed = True
     self.force_turn_nav_dir_last = BLINKER_NONE
     self.force_turn_active = False
+    self.force_turn_mode1_dir = BLINKER_NONE
+    self.force_turn_completed_dir = BLINKER_NONE
+    self.force_turn_peak_steer_deg = 0.0
+    self.force_turn_elapsed_t = 0.0
+    self.force_turn_repulse_count = 0
     self.turn_pulse_timer = 0.0
 
     # misc
@@ -262,12 +276,42 @@ class DesireHelper:
       return float(-steering_torque)
     return 0.0
 
+  @staticmethod
+  def _signed_steer_angle(blinker_dir: int, steering_angle_deg: float) -> float:
+    # steeringAngleDeg is positive for left, negative for right.
+    if blinker_dir == BLINKER_LEFT:
+      return float(steering_angle_deg)
+    if blinker_dir == BLINKER_RIGHT:
+      return float(-steering_angle_deg)
+    return 0.0
+
   def _clear_force_turn(self, *, rearm: bool = False):
     self.force_turn_latched_dir = BLINKER_NONE
     self.force_turn_source = "none"
     self.force_turn_active = False
+    self.force_turn_mode1_dir = BLINKER_NONE
+    self.force_turn_peak_steer_deg = 0.0
+    self.force_turn_elapsed_t = 0.0
+    self.force_turn_repulse_count = 0
     if rearm:
       self.force_turn_armed = True
+      self.force_turn_completed_dir = BLINKER_NONE
+
+  def _advance_force_turn_progress(self, turn_dir: int, carstate) -> bool:
+    """Update peak steering angle and elapsed time; return True if turn has finished straightening."""
+    signed_steer = self._signed_steer_angle(turn_dir, getattr(carstate, "steeringAngleDeg", 0.0))
+    if signed_steer > self.force_turn_peak_steer_deg:
+      self.force_turn_peak_steer_deg = signed_steer
+    if float(carstate.vEgo) >= TURN_ASSIST_PAUSE_SPEED:
+      self.force_turn_elapsed_t += DT_MDL
+
+    unwind_thresh = min(
+      FORCE_TURN_UNWIND_MAX_DEG,
+      max(FORCE_TURN_UNWIND_MIN_DEG, FORCE_TURN_UNWIND_RATIO * self.force_turn_peak_steer_deg),
+    )
+    unwound = self.force_turn_peak_steer_deg >= FORCE_TURN_COMPLETE_PEAK_DEG and signed_steer <= unwind_thresh
+    timed_out = self.force_turn_elapsed_t >= FORCE_TURN_MAX_SEC
+    return unwound or timed_out
 
   def _update_force_turn(self, carstate, carrotMan, lateral_active: bool,
                          below_lane_change_speed: bool, trailer_maneuver_blocked: bool,
@@ -280,13 +324,17 @@ class DesireHelper:
     if nav_dir != self.force_turn_nav_dir_last:
       if not driver_has_blinker:
         self.force_turn_armed = True
+        self.force_turn_completed_dir = BLINKER_NONE
       self.force_turn_nav_dir_last = nav_dir
 
     # Re-arm once the driver cycles the blinker or exits the current intersection window.
     if driver_has_blinker and driver_changed:
       self.force_turn_armed = True
+      self.force_turn_completed_dir = BLINKER_NONE
+      self.turn_disable_count = 0
     elif not driver_has_blinker and not nav_in_exit_window:
       self.force_turn_armed = True
+      self.force_turn_completed_dir = BLINKER_NONE
 
     if self.turnAssistMode <= 0 or not lateral_active or not below_lane_change_speed or trailer_maneuver_blocked:
       self._clear_force_turn(rearm=self.turnAssistMode <= 0)
@@ -296,13 +344,29 @@ class DesireHelper:
       self.force_turn_latched_dir = BLINKER_NONE
       self.force_turn_source = "none"
       if driver_has_blinker:
-        self.force_turn_active = True
-        return driver_st
-      if atc_enabled and self.atc_type in ("turn left", "turn right") and nav_in_window and atc_st in (BLINKER_LEFT, BLINKER_RIGHT):
-        self.force_turn_active = True
-        return atc_st
-      self.force_turn_active = False
-      return BLINKER_NONE
+        cand_dir = driver_st
+      elif atc_enabled and self.atc_type in ("turn left", "turn right") and nav_in_window and atc_st in (BLINKER_LEFT, BLINKER_RIGHT):
+        cand_dir = atc_st
+      else:
+        cand_dir = BLINKER_NONE
+
+      if cand_dir == BLINKER_NONE or cand_dir == self.force_turn_completed_dir:
+        self._clear_force_turn(rearm=False)
+        return BLINKER_NONE
+
+      if cand_dir != self.force_turn_mode1_dir:
+        self.force_turn_mode1_dir = cand_dir
+        self.force_turn_peak_steer_deg = max(0.0, self._signed_steer_angle(cand_dir, getattr(carstate, "steeringAngleDeg", 0.0)))
+        self.force_turn_elapsed_t = 0.0
+        self.force_turn_repulse_count = 0
+      elif self._advance_force_turn_progress(cand_dir, carstate):
+        self.force_turn_completed_dir = cand_dir
+        self.turn_disable_count = int(FORCE_TURN_COMPLETE_DISABLE_SEC / DT_MDL)
+        self._clear_force_turn(rearm=False)
+        return BLINKER_NONE
+
+      self.force_turn_active = True
+      return cand_dir
 
     # TurnAssistMode >= 2: engage forced turn desire only on an intentional driver nudge
     # toward either the driver blinker (priority) or active navigation turn guidance.
@@ -317,19 +381,25 @@ class DesireHelper:
 
       in_engage_speed = TURN_ASSIST_MIN_ENGAGE_SPEED <= float(carstate.vEgo) <= TURN_ASSIST_MAX_ENGAGE_SPEED
       if (self.force_turn_armed and in_engage_speed and cand_dir != BLINKER_NONE and
+          cand_dir != self.force_turn_completed_dir and
           self._signed_turn_torque(cand_dir, torque) >= TURN_ASSIST_TORQUE_THRESHOLD):
         self.force_turn_latched_dir = cand_dir
         self.force_turn_source = cand_source
         self.force_turn_armed = False
         self.force_turn_active = True
+        self.force_turn_peak_steer_deg = max(0.0, self._signed_steer_angle(cand_dir, getattr(carstate, "steeringAngleDeg", 0.0)))
+        self.force_turn_elapsed_t = 0.0
+        self.force_turn_repulse_count = 0
         return cand_dir
 
       self.force_turn_active = False
       return BLINKER_NONE
 
-    # Already latched: check opposing torque or source cancellation.
+    # Already latched: check opposing torque, source cancellation, or turn completion.
     latched_dir = self.force_turn_latched_dir
     if self._signed_turn_torque(latched_dir, torque) <= -TURN_ASSIST_TORQUE_THRESHOLD:
+      self.force_turn_completed_dir = latched_dir
+      self.turn_disable_count = int(FORCE_TURN_COMPLETE_DISABLE_SEC / DT_MDL)
       self._clear_force_turn(rearm=False)
       return BLINKER_NONE
 
@@ -346,6 +416,12 @@ class DesireHelper:
       elif nav_dir != latched_dir or not nav_in_exit_window:
         self._clear_force_turn(rearm=True)
         return BLINKER_NONE
+
+    if self._advance_force_turn_progress(latched_dir, carstate):
+      self.force_turn_completed_dir = latched_dir
+      self.turn_disable_count = int(FORCE_TURN_COMPLETE_DISABLE_SEC / DT_MDL)
+      self._clear_force_turn(rearm=False)
+      return BLINKER_NONE
 
     self.force_turn_active = True
     return latched_dir
@@ -621,10 +697,17 @@ class DesireHelper:
     if self.turn_direction != TurnDirection.none:
       self.desire = TURN_DESIRES[self.turn_direction]
       self.lane_change_direction = self.turn_direction
-      if self.force_turn_active:
+      can_repulse = (
+        self.force_turn_active and
+        self.force_turn_peak_steer_deg < FORCE_TURN_PEAK_COMMIT_DEG and
+        self.force_turn_repulse_count < FORCE_TURN_MAX_REPULSES and
+        not self.turn_desire_state
+      )
+      if can_repulse:
         self.turn_pulse_timer += DT_MDL
         if self.turn_pulse_timer >= TURN_DESIRE_REPULSE_SEC - 1e-6:
           self.turn_pulse_timer = 0.0
+          self.force_turn_repulse_count += 1
           self.desire = log.Desire.none
       else:
         self.turn_pulse_timer = 0.0

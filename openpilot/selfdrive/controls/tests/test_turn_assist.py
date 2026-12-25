@@ -458,19 +458,27 @@ class TestTurnAssist:
   def test_model_stable_ystd_timeout_abort_angle_and_pause_timeout(self):
     cm = make_carrot_man()
 
-    # 1) Model stable yStd[10] < 0.35 after 55% of target_deg (49.5 deg for 90 deg default)
+    # 1) Model stable yStd[10] < 0.35 after 55% of target_deg (49.5 deg for 90 deg default) while still gently curving (0.04)
     ta_ystd = TurnAssist(FakeParams(mode=2))
     ta_ystd.update(make_cs(v_kph=12.0, torque=-160.0, right_blinker=True), True, 0.0, 0.0, make_model(y_std_10=0.8), cm)
     for _ in range(210):  # ~52.5 deg at 25 deg/s
       ta_ystd.update(
         make_cs(v_kph=12.0, torque=0.0, right_blinker=True),
-        True, 0.0, 0.0, make_model(desired_curvature=0.0, y_std_10=0.25), cm, yaw_rate_rad=math.radians(25.0),
+        True, 0.0, 0.04, make_model(desired_curvature=0.04, y_std_10=0.25), cm, yaw_rate_rad=math.radians(25.0),
       )
       if ta_ystd.state == "fade":
         break
     assert ta_ystd.state == "fade"
     assert ta_ystd.fade_rate == pytest.approx(HANDOFF_FADE_RATE)
     assert ta_ystd.turned_deg < DEFAULT_MAX_ASSIST_DEG
+
+    # Once model straightens out during fade (0.0), fade escalates to ABORT_FADE_RATE for crisp release
+    ta_ystd.update(
+      make_cs(v_kph=12.0, torque=0.0, right_blinker=True),
+      True, 0.0, 0.0, make_model(desired_curvature=0.0, y_std_10=0.25), cm, yaw_rate_rad=0.0,
+    )
+    if ta_ystd.state == "fade":
+      assert ta_ystd.fade_rate == pytest.approx(ABORT_FADE_RATE)
 
     # 2) 8.0 s timeout guard when car barely rotates
     ta_to = TurnAssist(FakeParams(mode=2))
@@ -498,6 +506,65 @@ class TestTurnAssist:
       ta_pause.update(make_cs(v_kph=0.0, torque=0.0, right_blinker=True), True, 0.0, 0.0, make_model(), cm)
     assert ta_pause.state == "idle"
     assert not ta_pause.active
+
+  def test_straight_exit_handoff_model_straight_counter_and_steer_unwound(self):
+    cm = make_carrot_man()
+
+    # 1) model_straight must NOT cancel early at 25 deg (blind alley entry),
+    #    but DOES hand off rapidly after >= 40.5 deg when model confidently sees straight exit.
+    ta_s = TurnAssist(FakeParams(mode=2))
+    ta_s.update(make_cs(v_kph=18.0, torque=+160.0, left_blinker=True), True, 0.0, 0.0, make_model(y_std_10=0.25), cm)
+    for _ in range(100):  # 25 deg left at 25 deg/s
+      ta_s.update(
+        make_cs(v_kph=18.0, torque=0.0, left_blinker=True),
+        True, 0.0, 0.0, make_model(desired_curvature=0.0, y_std_10=0.25), cm, yaw_rate_rad=-math.radians(25.0),
+      )
+    assert ta_s.state == "ramp"  # still turning in; must not cancel early
+
+    for _ in range(100):  # continues past 40.5 deg + 0.25 s straight hold
+      ta_s.update(
+        make_cs(v_kph=18.0, torque=0.0, left_blinker=True),
+        True, 0.0, 0.0, make_model(desired_curvature=0.0, y_std_10=0.25), cm, yaw_rate_rad=-math.radians(25.0),
+      )
+      if ta_s.state == "fade":
+        break
+    assert ta_s.state == "fade"
+    assert ta_s.fade_rate == pytest.approx(ABORT_FADE_RATE)
+
+    # 2) model_counter (model actively counter-steering back to straight after >= 40.5 deg)
+    ta_c = TurnAssist(FakeParams(mode=2))
+    ta_c.update(make_cs(v_kph=20.0, torque=+160.0, left_blinker=True), True, 0.0, 0.0, make_model(y_std_10=0.8), cm)
+    for _ in range(170):  # 42.5 deg left
+      ta_c.update(
+        make_cs(v_kph=20.0, torque=0.0, left_blinker=True),
+        True, 0.0, 0.0, make_model(desired_curvature=0.0, y_std_10=0.8), cm, yaw_rate_rad=-math.radians(25.0),
+      )
+    assert ta_c.state == "ramp"
+    for _ in range(20):  # model outputs +0.02 (right = opposite to left turn) for 0.15 s
+      ta_c.update(
+        make_cs(v_kph=20.0, torque=0.0, left_blinker=True),
+        True, 0.0, +0.02, make_model(desired_curvature=+0.02, y_std_10=0.8), cm, yaw_rate_rad=-math.radians(10.0),
+      )
+      if ta_c.state == "fade":
+        break
+    assert ta_c.state == "fade"
+    assert ta_c.fade_rate == pytest.approx(ABORT_FADE_RATE)
+
+    # 3) steer_unwound: wheel peaks at +160 deg left (turned >= 25 deg), then unwinds to +40 deg -> immediate fast fade
+    ta_u = TurnAssist(FakeParams(mode=2))
+    ta_u.update(make_cs(v_kph=15.0, torque=+160.0, left_blinker=True, steer_angle_deg=20.0), True, 0.0, 0.0, make_model(), cm)
+    for _ in range(120):  # 30 deg turned, wheel at +160 deg left
+      ta_u.update(
+        make_cs(v_kph=15.0, torque=0.0, left_blinker=True, steer_angle_deg=160.0),
+        True, 0.0, 0.0, make_model(desired_curvature=0.0, y_std_10=0.8), cm, yaw_rate_rad=-math.radians(25.0),
+      )
+    assert ta_u.state == "ramp"
+    ta_u.update(
+      make_cs(v_kph=15.0, torque=0.0, left_blinker=True, steer_angle_deg=40.0),
+      True, 0.0, 0.0, make_model(desired_curvature=0.0, y_std_10=0.8), cm, yaw_rate_rad=-math.radians(5.0),
+    )
+    assert ta_u.state == "fade"
+    assert ta_u.fade_rate == pytest.approx(ABORT_FADE_RATE)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -543,7 +610,7 @@ class TestLayer1DesireAndCurvature:
 
   def test_mode_0_keeps_stock_alley_block_and_80deg_disable(self):
     helper = _make_helper(mode=0)
-    cs = make_cs(v_kph=12.0, right_blinker=True, steer_angle_deg=95.0)
+    cs = make_cs(v_kph=12.0, right_blinker=True, steer_angle_deg=-95.0)
     model = make_model(orient_now=0.6, orient_future=0.1)
     cm = make_carrot_man(x_turn_info=2, x_dist=15.0, atc_type="none")
 
@@ -555,17 +622,32 @@ class TestLayer1DesireAndCurvature:
     helper._check_desire_state(model, cs, "turn")
     assert helper.turn_disable_count > 0
 
-  def test_mode_1_bypasses_alley_edge_repulses_and_suppresses_80deg_disable(self):
+  def test_mode_1_entry_repulse_commit_stop_and_unwind_completion(self):
     helper = _make_helper(mode=1)
-    cs = make_cs(v_kph=12.0, right_blinker=True, steer_angle_deg=120.0)
     model = make_model(orient_now=0.6, orient_future=0.1)
     cm = make_carrot_man(x_turn_info=-1, x_dist=100.0, atc_type="none")
 
-    desires = [helper.update(cs, model, True, 0.0, cm, SimpleNamespace()) for _ in range(21)]
+    # Pre-commit corner entry (right steer -20 deg < 65 deg): bypasses alley edge and re-pulses at frame 20 (1.0 s)
+    cs_entry = make_cs(v_kph=12.0, right_blinker=True, steer_angle_deg=-20.0)
+    desires = [helper.update(cs_entry, model, True, 0.0, cm, SimpleNamespace()) for _ in range(21)]
     assert helper.turn_disable_count == 0
     assert all(d == log.Desire.turnRight for d in desires[:19])
-    assert desires[19] == log.Desire.none  # 1.0 s re-pulse blank at frame 20 (20 * 0.05 s)
-    assert desires[20] == log.Desire.turnRight  # rising edge on frame 21
+    assert desires[19] == log.Desire.none
+    assert desires[20] == log.Desire.turnRight
+
+    # Once committed into the turn (-120 deg right), suppress 80 deg disable AND stop further re-pulses
+    cs_mid = make_cs(v_kph=12.0, right_blinker=True, steer_angle_deg=-120.0)
+    mid_desires = [helper.update(cs_mid, model, True, 0.0, cm, SimpleNamespace()) for _ in range(25)]
+    assert helper.turn_disable_count == 0
+    assert all(d == log.Desire.turnRight for d in mid_desires)
+
+    # Once wheel unwinds to straight (-30 deg) with blinker still lingering, turn completes and locks out re-turn
+    helper.right.dist_to_edge_far = 10.0  # even if stock classifier would say "turn"
+    cs_exit = make_cs(v_kph=12.0, right_blinker=True, steer_angle_deg=-30.0)
+    assert helper.update(cs_exit, model, True, 0.0, cm, SimpleNamespace()) == log.Desire.none
+    assert not helper.force_turn_active
+    assert helper.turn_disable_count > 0
+    assert helper.update(cs_exit, model, True, 0.0, cm, SimpleNamespace()) == log.Desire.none
 
   def test_mode_2_nav_only_nudge_latch_repulse_and_opposing_cancel(self):
     helper = _make_helper(mode=2)
@@ -578,13 +660,13 @@ class TestLayer1DesireAndCurvature:
     # Too fast (26 kph > 25 kph engage cap) -> does not latch even with nudge
     assert helper.update(make_cs(v_kph=26.0, torque=-160.0), model, True, 0.0, cm, SimpleNamespace()) == log.Desire.none
 
-    # Gentle right nudge (-150) at 12 kph with blinker OFF -> latches forced turnRight
-    assert helper.update(make_cs(v_kph=12.0, torque=-150.0, steer_angle_deg=110.0), model, True, 0.0, cm, SimpleNamespace()) == log.Desire.turnRight
+    # Gentle right nudge (-150) at 12 kph with blinker OFF during entry (-15 deg) -> latches forced turnRight
+    assert helper.update(make_cs(v_kph=12.0, torque=-150.0, steer_angle_deg=-15.0), model, True, 0.0, cm, SimpleNamespace()) == log.Desire.turnRight
     assert helper.force_turn_active
     assert helper.turn_disable_count == 0
 
-    # Stays latched hands-free across 19 more frames, blanks at frame 20, re-pulses at frame 21
-    desires = [helper.update(make_cs(v_kph=12.0, torque=0.0, steer_angle_deg=110.0), model, True, 0.0, cm, SimpleNamespace()) for _ in range(20)]
+    # Stays latched hands-free across 19 more frames at entry angle, blanks at frame 20, re-pulses at frame 21
+    desires = [helper.update(make_cs(v_kph=12.0, torque=0.0, steer_angle_deg=-15.0), model, True, 0.0, cm, SimpleNamespace()) for _ in range(20)]
     assert all(d == log.Desire.turnRight for d in desires[:18])
     assert desires[18] == log.Desire.none
     assert desires[19] == log.Desire.turnRight
@@ -598,7 +680,36 @@ class TestLayer1DesireAndCurvature:
     cm_exit = make_carrot_man(x_turn_info=2, x_dist=-25.0, atc_type="none")
     helper.update(make_cs(v_kph=12.0, torque=0.0), model, True, 0.0, cm_exit, SimpleNamespace())
     cm_left = make_carrot_man(x_turn_info=1, x_dist=15.0, atc_type="none")
-    assert helper.update(make_cs(v_kph=12.0, torque=+150.0), model, True, 0.0, cm_left, SimpleNamespace()) == log.Desire.turnLeft
+    assert helper.update(make_cs(v_kph=12.0, torque=+150.0, steer_angle_deg=15.0), model, True, 0.0, cm_left, SimpleNamespace()) == log.Desire.turnLeft
+
+  def test_mode_2_blinker_left_turn_completes_on_unwind_and_blocks_second_turn(self):
+    helper = _make_helper(mode=2)
+    helper.left.dist_to_edge_far = 10.0  # open straight road after turn where stock classifier would otherwise emit turn
+    model = make_model(orient_now=0.6, orient_future=0.1)
+    cm = make_carrot_man(x_turn_info=-1, x_dist=0.0, atc_type="none")
+
+    # Engage left turn with blinker + nudge
+    cs_engage = make_cs(v_kph=14.0, torque=+160.0, left_blinker=True, steer_angle_deg=20.0)
+    assert helper.update(cs_engage, model, True, 0.0, cm, SimpleNamespace()) == log.Desire.turnLeft
+    assert helper.force_turn_active
+
+    # Mid-turn at +150 deg left: holds turnLeft steadily without sending extra re-pulses
+    cs_mid = make_cs(v_kph=14.0, torque=0.0, left_blinker=True, steer_angle_deg=150.0)
+    mid = [helper.update(cs_mid, model, True, 0.0, cm, SimpleNamespace()) for _ in range(25)]
+    assert all(d == log.Desire.turnLeft for d in mid)
+
+    # Straightaway entry: wheel unwinds to +40 deg while blinker is STILL ON -> immediately returns Desire.none and blocks stock turn
+    cs_exit = make_cs(v_kph=18.0, torque=0.0, left_blinker=True, steer_angle_deg=40.0)
+    for _ in range(25):
+      assert helper.update(cs_exit, model, True, 0.0, cm, SimpleNamespace()) == log.Desire.none
+    assert not helper.force_turn_active
+    assert helper.turn_disable_count > 0
+
+    # Cycling blinker OFF then ON clears lock for the next genuine corner
+    cs_off = make_cs(v_kph=15.0, torque=0.0, left_blinker=False, steer_angle_deg=5.0)
+    cs_next = make_cs(v_kph=15.0, torque=+160.0, left_blinker=True, steer_angle_deg=10.0)
+    helper.update(cs_off, model, True, 0.0, cm, SimpleNamespace())
+    assert helper.update(cs_next, model, True, 0.0, cm, SimpleNamespace()) == log.Desire.turnLeft
 
 
 class TestTurnAssistMenuSchema:
